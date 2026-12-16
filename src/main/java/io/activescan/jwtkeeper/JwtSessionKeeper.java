@@ -12,6 +12,7 @@ import io.activescan.jwtkeeper.core.KeeperLog;
 import io.activescan.jwtkeeper.core.TokenManager;
 import io.activescan.jwtkeeper.ui.KeeperTab;
 
+import javax.swing.SwingUtilities;
 import java.time.Clock;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -41,11 +42,25 @@ public final class JwtSessionKeeper implements BurpExtension {
         api.http().registerHttpHandler(handler);
         api.http().registerSessionHandlingAction(new KeeperSessionAction(store, injector));
 
-        KeeperTab tab = new KeeperTab(api, store, tokens, flows, handler, log);
+        KeeperTab tab = createTabOnEdt(api, store, tokens, flows, handler, log);
         api.userInterface().registerSuiteTab("JWT Keeper", tab.component());
         api.userInterface().registerContextMenuItemsProvider(new KeeperContextMenu(api, store, tokens, log));
-        api.extension().registerUnloadingHandler(tab::dispose);
+        api.extension().registerUnloadingHandler(() -> SwingUtilities.invokeLater(tab::dispose));
 
         log.info(NAME + " loaded. Right-click your refresh request > JWT Session Keeper > Use as REFRESH request to get started.");
+    }
+
+    private static KeeperTab createTabOnEdt(MontoyaApi api, ConfigStore store, TokenManager tokens, BurpFlows flows,
+                                            KeeperHttpHandler handler, KeeperLog log) {
+        if (SwingUtilities.isEventDispatchThread()) {
+            return new KeeperTab(api, store, tokens, flows, handler, log);
+        }
+        AtomicReference<KeeperTab> ref = new AtomicReference<>();
+        try {
+            SwingUtilities.invokeAndWait(() -> ref.set(new KeeperTab(api, store, tokens, flows, handler, log)));
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to initialize JWT Keeper UI", e);
+        }
+        return ref.get();
     }
 }

@@ -25,13 +25,13 @@ Requires **JDK 21**. The Gradle wrapper (`gradlew` / `gradlew.bat`) is included.
 .\gradlew.bat clean check jar
 ```
 
-Output JAR: `build/libs/jwt-session-keeper-1.0.1.jar` (self-contained fat JAR bundling Gson; Montoya API is provided by Burp at runtime).
+Output JAR: `build/libs/jwt-session-keeper-1.0.2.jar` (self-contained fat JAR bundling Gson; Montoya API is provided by Burp at runtime).
 
 ## Load into Burp Suite
 
 1. Open Burp Suite Pro → **Extensions** → **Installed** → **Add**.
 2. Set **Extension type** to **Java**.
-3. Select `build/libs/jwt-session-keeper-1.0.1.jar` and click **Next**.
+3. Select `build/libs/jwt-session-keeper-1.0.2.jar` and click **Next**.
 4. A new **JWT Keeper** tab appears in the top bar.
 
 ## Quick Start
