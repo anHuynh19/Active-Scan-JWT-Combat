@@ -111,6 +111,7 @@ public final class KeeperContextMenu implements ContextMenuItemsProvider {
 
         String title = isRefresh ? "Refresh request configured" : "Login request configured";
         log.info(title + " (" + svc.host() + rr.request().path() + ")");
+        appendScopeNote(rr.request().url(), report);
         if (!store.get().enabled) report.append("\nRemember to tick 'Enabled' on the JWT Keeper tab.");
         show(title, report.toString());
     }
@@ -138,7 +139,22 @@ public final class KeeperContextMenu implements ContextMenuItemsProvider {
             }
         }
         log.info("Token placement detected: " + locs);
+        appendScopeNote(rr.request().url(), sb);
         show("Token placement detected", sb.toString());
+    }
+
+    private void appendScopeNote(String url, StringBuilder sb) {
+        if (url == null || url.isBlank()) return;
+        try {
+            if (api.scope().isInScope(url)) {
+                sb.append("\nBurp Target Scope: this URL is in scope.");
+            } else {
+                sb.append("\nNote: this URL is currently NOT in Burp Target > Scope. "
+                        + "JWT Keeper only modifies requests that are in Burp's Target Scope.");
+            }
+        } catch (RuntimeException ignored) {
+            // ignore if URL cannot be parsed
+        }
     }
 
     private void show(String title, String msg) {

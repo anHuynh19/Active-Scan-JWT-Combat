@@ -1,6 +1,7 @@
 package io.activescan.jwtkeeper.ui;
 
 import burp.api.montoya.MontoyaApi;
+import burp.api.montoya.core.Registration;
 import com.google.gson.GsonBuilder;
 import io.activescan.jwtkeeper.burp.BurpFlows;
 import io.activescan.jwtkeeper.burp.ConfigStore;
@@ -78,7 +79,8 @@ public final class KeeperTab {
     private final JTable locTable = new JTable(locModel);
     private final JComboBox<Config.ReplaceMode> replaceMode = new JComboBox<>(Config.ReplaceMode.values());
     private final JCheckBox addIfMissing = new JCheckBox("Add the token to requests that don't have one");
-    private final JCheckBox onlyInScope = new JCheckBox("Only in-scope requests (Target > Scope)");
+    private final JLabel scopeStatusLabel = new JLabel();
+    private final JButton addHostToScopeButton = new JButton("Add host to Burp Target Scope");
     private final Map<String, JCheckBox> toolBoxes = new LinkedHashMap<>();
 
     private final JSpinner skew = spinner(60, 0, 3600);
@@ -90,6 +92,7 @@ public final class KeeperTab {
     private final JSpinner maxFailures = spinner(5, 1, 100);
 
     private final Timer timer;
+    private final Registration scopeRegistration;
 
     public KeeperTab(MontoyaApi api, ConfigStore store, TokenManager tokens, BurpFlows flows,
                      KeeperHttpHandler handler, KeeperLog log) {
@@ -123,6 +126,10 @@ public final class KeeperTab {
         log.addSink(this::appendLog);
         store.addListener(() -> SwingUtilities.invokeLater(this::loadFromConfig));
         tokens.addListener(() -> SwingUtilities.invokeLater(this::refreshStatus));
+        scopeRegistration = api.scope().registerScopeChangeHandler(change -> {
+            handler.resetOutOfScopeHints();
+            SwingUtilities.invokeLater(this::refreshStatus);
+        });
         loadFromConfig();
         api.userInterface().applyThemeToComponent(root);
 
@@ -136,6 +143,7 @@ public final class KeeperTab {
 
     public void dispose() {
         timer.stop();
+        if (scopeRegistration != null) scopeRegistration.deregister();
     }
 
     // ------------------------------------------------------------------ layout
@@ -220,7 +228,12 @@ public final class KeeperTab {
                 + "Use 'Always' for opaque (non-JWT) tokens.</i></html>"), g);
         g.gridwidth = 1;
         g.gridy = 2; g.gridx = 1; opts.add(addIfMissing, g);
-        g.gridy = 3; g.gridx = 1; opts.add(onlyInScope, g);
+        addHostToScopeButton.setToolTipText("Calls Burp's Target > Scope include rule for the configured refresh/login host");
+        addHostToScopeButton.addActionListener(e -> addConfiguredHostToScope());
+        JPanel scopePanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        scopePanel.add(scopeStatusLabel);
+        scopePanel.add(addHostToScopeButton);
+        row(opts, g, 3, "Target scope:", scopePanel, null);
 
         JPanel toolsPanel = new JPanel(new FlowLayout(FlowLayout.LEFT));
         for (String t : TOOL_NAMES) {
@@ -281,7 +294,6 @@ public final class KeeperTab {
         }
         replaceMode.setSelectedItem(c.replaceMode);
         addIfMissing.setSelected(c.addIfMissing);
-        onlyInScope.setSelected(c.onlyInScope);
         toolBoxes.forEach((name, box) -> box.setSelected(c.tools.contains(name)));
 
         skew.setValue(c.refreshSkewSeconds);
@@ -314,7 +326,6 @@ public final class KeeperTab {
         c.locations = locs;
         c.replaceMode = (Config.ReplaceMode) replaceMode.getSelectedItem();
         c.addIfMissing = addIfMissing.isSelected();
-        c.onlyInScope = onlyInScope.isSelected();
         Set<String> tools = new LinkedHashSet<>();
         toolBoxes.forEach((name, box) -> { if (box.isSelected()) tools.add(name); });
         c.tools = tools;
@@ -377,9 +388,25 @@ public final class KeeperTab {
         if (s.expiresAtEpochSec() != null) {
             sb.append("Expires at   : ").append(java.time.Instant.ofEpochSecond(s.expiresAtEpochSec())).append('\n');
         }
+        sb.append("Scope        : Burp Suite Target Scope (Target > Scope)");
+        String origin = configuredOrigin(c);
+        if (origin != null) {
+            boolean inScope = isOriginInScope(origin);
+            sb.append("  |  ").append(origin).append(inScope ? " is IN scope" : " is NOT in scope");
+            scopeStatusLabel.setText(inScope
+                    ? "Uses Burp Target > Scope (" + origin + " is in scope)"
+                    : "Uses Burp Target > Scope (" + origin + " is not in scope)");
+            addHostToScopeButton.setText("Add " + origin + " to Target Scope");
+            addHostToScopeButton.setVisible(!inScope);
+        } else {
+            scopeStatusLabel.setText("Uses Burp Suite Target > Scope (always enforced)");
+            addHostToScopeButton.setVisible(false);
+        }
+        sb.append('\n');
         sb.append("Refreshes: ").append(s.refreshCount()).append("   Logins: ").append(s.loginCount())
                 .append("   Requests updated: ").append(handler.injectedCount())
-                .append("   Expired-session retries: ").append(handler.retriedCount()).append('\n');
+                .append("   Expired-session retries: ").append(handler.retriedCount())
+                .append("   Skipped (out of scope): ").append(handler.skippedOutOfScopeCount()).append('\n');
         if (s.lastError() != null) sb.append("Last error   : ").append(s.lastError()).append('\n');
         Jwt j = Jwt.parse(s.accessToken());
         if (j != null) {
@@ -403,6 +430,37 @@ public final class KeeperTab {
     }
 
     // ------------------------------------------------------------------ helpers
+
+    private void addConfiguredHostToScope() {
+        String origin = configuredOrigin(store.get());
+        if (origin == null) return;
+        try {
+            api.scope().includeInScope(origin);
+            handler.resetOutOfScopeHints();
+            appendLog("Added " + origin + " to Burp Target > Scope.");
+            refreshStatus();
+        } catch (RuntimeException ex) {
+            appendLog("Could not add " + origin + " to Burp Target > Scope: " + ex.getMessage());
+        }
+    }
+
+    private boolean isOriginInScope(String origin) {
+        try {
+            return api.scope().isInScope(origin);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static String configuredOrigin(Config c) {
+        Config.Flow f = (c.refreshFlow != null && c.refreshFlow.host != null && !c.refreshFlow.host.isBlank())
+                ? c.refreshFlow
+                : (c.loginFlow != null && c.loginFlow.host != null && !c.loginFlow.host.isBlank() ? c.loginFlow : null);
+        if (f == null) return null;
+        String scheme = f.https ? "https" : "http";
+        boolean defaultPort = (f.https && f.port == 443) || (!f.https && f.port == 80) || f.port <= 0;
+        return scheme + "://" + f.host.trim() + (defaultPort ? "" : ":" + f.port) + "/";
+    }
 
     private JButton asyncButton(String label, String tip, Runnable action) {
         JButton b = new JButton(label);

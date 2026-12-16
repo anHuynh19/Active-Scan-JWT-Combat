@@ -13,6 +13,7 @@ Built on **Java 21** and **Montoya API 2026.7**.
 - **Simple re-login fallback:** if the refresh request fails (e.g., refresh token expired), automatically runs a configured single-request login flow to recover the session.
 - **401 retry safety net + circuit breaker:** if a request still gets a session-expired response (configurable status codes or regex), renews once and replays that request transparently. Pauses after repeated consecutive failures to avoid account lockouts.
 - **Preserves JWT security checks (Smart replace mode):** only replaces tokens issued by the extension or stale copies of the same session. Tampered tokens (changed claims/headers, modified/stripped signatures, `alg=none`, appended payloads) are left untouched.
+- **Burp Target Scope native:** always enforces Burp Suite's **Target → Scope** via Montoya's `Scope` API (`api.scope().isInScope(...)`) with live `ScopeChangeHandler` updates, an out-of-scope counter, and a one-click button to add the target host to Burp Target Scope.
 - **Project persistence:** configuration and tokens are saved inside your Burp project file.
 - **Optional Session Handling Action:** also registers as `JWT Session Keeper: inject token` under *Settings → Sessions* if you prefer Burp's native rule scoping.
 
@@ -24,13 +25,13 @@ Requires **JDK 21**. The Gradle wrapper (`gradlew` / `gradlew.bat`) is included.
 .\gradlew.bat clean check jar
 ```
 
-Output JAR: `build/libs/jwt-session-keeper-1.0.0.jar` (self-contained fat JAR bundling Gson; Montoya API is provided by Burp at runtime).
+Output JAR: `build/libs/jwt-session-keeper-1.0.1.jar` (self-contained fat JAR bundling Gson; Montoya API is provided by Burp at runtime).
 
 ## Load into Burp Suite
 
 1. Open Burp Suite Pro → **Extensions** → **Installed** → **Add**.
 2. Set **Extension type** to **Java**.
-3. Select `build/libs/jwt-session-keeper-1.0.0.jar` and click **Next**.
+3. Select `build/libs/jwt-session-keeper-1.0.1.jar` and click **Next**.
 4. A new **JWT Keeper** tab appears in the top bar.
 
 ## Quick Start
@@ -41,7 +42,7 @@ Output JAR: `build/libs/jwt-session-keeper-1.0.0.jar` (self-contained fat JAR bu
 2. *(Optional)* Right-click your **login request** → **Use as LOGIN request (re-login fallback)** in case the refresh token itself expires during a long scan.
 3. *(Optional)* Right-click any authenticated API request → **Detect token placement from this API request**, or configure custom header / cookie / parameter placements manually on the **Token placement** tab.
 4. Open the **JWT Keeper** tab, click **Test this request** on the **Refresh request** tab to verify extraction, then tick **Enabled** (and click **Save settings**).
-5. Run your Active Scan (make sure your target is in **Target → Scope** if *Only in-scope requests* is enabled, and exclude logout/revoke endpoints from scope so the scanner doesn't terminate its own session).
+5. Make sure your target is included in Burp's **Target → Scope** (JWT Keeper always follows Burp Suite's Target Scope; exclude logout/revoke endpoints from scope so the scanner doesn't terminate its own session), then run your Active Scan.
 
 ## Notes on Smart Replace Mode
 

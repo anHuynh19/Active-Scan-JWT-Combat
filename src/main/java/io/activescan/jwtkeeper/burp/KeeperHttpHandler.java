@@ -16,13 +16,14 @@ import io.activescan.jwtkeeper.core.KeeperLog;
 import io.activescan.jwtkeeper.core.TokenManager;
 
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
 /**
- * Injects the current token into outgoing requests, and transparently retries once (with a renewed
- * token) when the server says the session expired.
+ * Injects the current token into outgoing in-scope requests (per Burp Suite's Target &gt; Scope),
+ * and transparently retries once (with a renewed token) when the server says the session expired.
  */
 public final class KeeperHttpHandler implements HttpHandler {
 
@@ -34,8 +35,11 @@ public final class KeeperHttpHandler implements HttpHandler {
 
     /** Tracks message IDs of our own refresh/login/retry requests so we never intercept or re-retry them. */
     private final ConcurrentHashMap<Integer, Long> internalMessageIds = new ConcurrentHashMap<>();
+    /** Hosts we already logged an out-of-scope hint for (avoids spamming the log). */
+    private final Set<String> loggedOutOfScopeHosts = ConcurrentHashMap.newKeySet();
     private final AtomicLong injected = new AtomicLong();
     private final AtomicLong retried = new AtomicLong();
+    private final AtomicLong skippedOutOfScope = new AtomicLong();
 
     public KeeperHttpHandler(MontoyaApi api, ConfigStore store, TokenManager tokens, TokenInjector injector, KeeperLog log) {
         this.api = api;
@@ -47,6 +51,11 @@ public final class KeeperHttpHandler implements HttpHandler {
 
     public long injectedCount() { return injected.get(); }
     public long retriedCount() { return retried.get(); }
+    public long skippedOutOfScopeCount() { return skippedOutOfScope.get(); }
+
+    public void resetOutOfScopeHints() {
+        loggedOutOfScopeHosts.clear();
+    }
 
     @Override
     public RequestToBeSentAction handleHttpRequestToBeSent(HttpRequestToBeSent request) {
@@ -55,7 +64,11 @@ public final class KeeperHttpHandler implements HttpHandler {
             return RequestToBeSentAction.continueWith(request.withRemovedHeader(BurpFlows.INTERNAL_HEADER));
         }
         Config c = store.get();
-        if (!applies(c, request.toolSource(), request.isInScope())) return RequestToBeSentAction.continueWith(request);
+        if (!matchesTool(c, request.toolSource())) return RequestToBeSentAction.continueWith(request);
+        if (!isInTargetScope(request)) {
+            onOutOfScope(request, c);
+            return RequestToBeSentAction.continueWith(request);
+        }
         try {
             HttpRequest out = injector.inject(request, c);
             if (out != request) injected.incrementAndGet();
@@ -74,7 +87,7 @@ public final class KeeperHttpHandler implements HttpHandler {
         Config c = store.get();
         if (!c.retryOnInvalid) return ResponseReceivedAction.continueWith(response);
         HttpRequest req = response.initiatingRequest();
-        if (req == null || !applies(c, response.toolSource(), req.isInScope())) {
+        if (req == null || !matchesTool(c, response.toolSource()) || !isInTargetScope(req)) {
             return ResponseReceivedAction.continueWith(response);
         }
         try {
@@ -113,6 +126,39 @@ public final class KeeperHttpHandler implements HttpHandler {
         }
     }
 
+    /** Evaluates the request directly against Burp Suite's Target &gt; Scope. */
+    boolean isInTargetScope(HttpRequest request) {
+        if (request == null) return false;
+        try {
+            String url = request.url();
+            if (url != null && !url.isBlank()) {
+                return api.scope().isInScope(url);
+            }
+        } catch (RuntimeException ignored) {
+            // Fall through to request.isInScope() if url() fails on a malformed request.
+        }
+        try {
+            return request.isInScope();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private void onOutOfScope(HttpRequest request, Config c) {
+        skippedOutOfScope.incrementAndGet();
+        if (loggedOutOfScopeHosts.size() >= 25) return;
+        try {
+            String host = request.httpService() != null ? request.httpService().host() : null;
+            if (host == null || loggedOutOfScopeHosts.contains(host)) return;
+            if (!injector.find(request, TokenInjector.enabledLocations(c)).isEmpty() && loggedOutOfScopeHosts.add(host)) {
+                log.info("Skipped out-of-scope request to " + host
+                        + " (add it in Burp Target > Scope if JWT Keeper should manage it)");
+            }
+        } catch (RuntimeException ignored) {
+            // Best-effort diagnostic hint only.
+        }
+    }
+
     private void trackInternal(int messageId) {
         long now = System.currentTimeMillis();
         internalMessageIds.put(messageId, now);
@@ -128,10 +174,13 @@ public final class KeeperHttpHandler implements HttpHandler {
         return p != null && response.contains(p);
     }
 
-    static boolean applies(Config c, ToolSource source, boolean inScope) {
+    static boolean matchesTool(Config c, ToolSource source) {
         if (!c.enabled) return false;
-        if (c.onlyInScope && !inScope) return false;
         ToolType t = source == null ? null : source.toolType();
         return t != null && c.tools.contains(t.name());
+    }
+
+    static boolean applies(Config c, ToolSource source, boolean inTargetScope) {
+        return inTargetScope && matchesTool(c, source);
     }
 }

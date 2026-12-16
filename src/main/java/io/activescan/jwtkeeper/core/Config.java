@@ -50,9 +50,8 @@ public final class Config {
 
     public List<TokenLocation> locations = new ArrayList<>(List.of(TokenLocation.bearer()));
 
-    /** Burp tool names (ToolType enum names) the extension acts on. */
+    /** Burp tool names (ToolType enum names) the extension acts on. Scope is always Burp's Target > Scope. */
     public Set<String> tools = new LinkedHashSet<>(List.of("SCANNER", "INTRUDER", "REPEATER"));
-    public boolean onlyInScope = true;
     public ReplaceMode replaceMode = ReplaceMode.SMART;
     public boolean addIfMissing = false;
 

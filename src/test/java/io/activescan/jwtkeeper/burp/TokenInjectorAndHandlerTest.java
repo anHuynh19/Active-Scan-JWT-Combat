@@ -1,10 +1,12 @@
 package io.activescan.jwtkeeper.burp;
 
+import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.core.ToolSource;
 import burp.api.montoya.core.ToolType;
 import burp.api.montoya.http.message.params.HttpParameter;
 import burp.api.montoya.http.message.params.HttpParameterType;
 import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.scope.Scope;
 import io.activescan.jwtkeeper.core.Config;
 import io.activescan.jwtkeeper.core.KeeperLog;
 import io.activescan.jwtkeeper.core.TokenLocation;
@@ -177,18 +179,46 @@ class TokenInjectorAndHandlerTest {
     }
 
     @Test
-    void handlerAppliesFilter() {
+    void handlerAlwaysUsesBurpTargetScope() {
         Config c = new Config();
         c.enabled = false;
         assertFalse(KeeperHttpHandler.applies(c, tool(ToolType.SCANNER), true));
 
         c.enabled = true;
-        c.onlyInScope = true;
         assertTrue(KeeperHttpHandler.applies(c, tool(ToolType.SCANNER), true));
-        assertFalse(KeeperHttpHandler.applies(c, tool(ToolType.SCANNER), false));
+        assertFalse(KeeperHttpHandler.applies(c, tool(ToolType.SCANNER), false),
+                "out-of-scope requests must always be ignored");
         assertFalse(KeeperHttpHandler.applies(c, tool(ToolType.PROXY), true));
+    }
 
-        c.onlyInScope = false;
-        assertTrue(KeeperHttpHandler.applies(c, tool(ToolType.SCANNER), false));
+    @Test
+    void handlerDelegatesScopeCheckToBurpScopeApi() {
+        Scope fakeScope = (Scope) Proxy.newProxyInstance(
+                Scope.class.getClassLoader(),
+                new Class<?>[]{Scope.class},
+                (p, m, a) -> "isInScope".equals(m.getName()) && ((String) a[0]).startsWith("https://in-scope.example/"));
+        MontoyaApi fakeApi = (MontoyaApi) Proxy.newProxyInstance(
+                MontoyaApi.class.getClassLoader(),
+                new Class<?>[]{MontoyaApi.class},
+                (p, m, a) -> "scope".equals(m.getName()) ? fakeScope : null);
+
+        KeeperHttpHandler handler = new KeeperHttpHandler(fakeApi, null, null, null, new KeeperLog());
+        HttpRequest inScopeReq = urlOnlyRequest("https://in-scope.example/api/profile");
+        HttpRequest outOfScopeReq = urlOnlyRequest("https://other.example/api/profile");
+
+        assertTrue(handler.isInTargetScope(inScopeReq));
+        assertFalse(handler.isInTargetScope(outOfScopeReq));
+        assertFalse(handler.isInTargetScope(null));
+    }
+
+    private static HttpRequest urlOnlyRequest(String url) {
+        return (HttpRequest) Proxy.newProxyInstance(
+                HttpRequest.class.getClassLoader(),
+                new Class<?>[]{HttpRequest.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "url" -> url;
+                    case "isInScope" -> false;
+                    default -> throw new UnsupportedOperationException(m.getName());
+                });
     }
 }
