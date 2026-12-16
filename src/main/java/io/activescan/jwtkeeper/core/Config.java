@@ -72,6 +72,15 @@ public final class Config {
     /** Stop trying after this many failed renewals in a row (protects against account lockout). */
     public int maxConsecutiveFailures = 5;
 
+    /** Request queue / throttling (optional; prevents sending all requests concurrently). */
+    public boolean queueEnabled = false;
+    /** Maximum in-flight queued requests (1 = strict one-by-one FIFO queue). */
+    public int queueMaxConcurrent = 1;
+    /** Delay in milliseconds between queued requests (0 = send next immediately when a slot frees up). */
+    public int queueDelayMs = 200;
+    /** Safety timeout in seconds after which an uncompleted slot is auto-released (prevents deadlocks). */
+    public int queueLeaseTimeoutSeconds = 60;
+
     // ---------------------------------------------------------------- helpers
 
     public Set<Integer> invalidStatusSet() {
@@ -134,6 +143,9 @@ public final class Config {
         if (locations == null) locations = new ArrayList<>();
         if (tools == null) tools = new LinkedHashSet<>();
         if (replaceMode == null) replaceMode = ReplaceMode.SMART;
+        if (queueMaxConcurrent < 1) queueMaxConcurrent = 1;
+        if (queueDelayMs < 0) queueDelayMs = 0;
+        if (queueLeaseTimeoutSeconds < 5) queueLeaseTimeoutSeconds = 60;
         return this;
     }
 }

@@ -10,6 +10,7 @@ import io.activescan.jwtkeeper.burp.KeeperHttpHandler;
 import io.activescan.jwtkeeper.core.Config;
 import io.activescan.jwtkeeper.core.Jwt;
 import io.activescan.jwtkeeper.core.KeeperLog;
+import io.activescan.jwtkeeper.core.RequestQueue;
 import io.activescan.jwtkeeper.core.TokenLocation;
 import io.activescan.jwtkeeper.core.TokenManager;
 
@@ -68,6 +69,7 @@ public final class KeeperTab {
     private final ConfigStore store;
     private final TokenManager tokens;
     private final KeeperHttpHandler handler;
+    private final RequestQueue queue;
     private final Font monoFont;
 
     private final JPanel root = new JPanel(new BorderLayout());
@@ -81,6 +83,7 @@ public final class KeeperTab {
     private final JLabel countersValue = new JLabel("-");
     private final JLabel statusScopeLabel = new JLabel();
     private final JButton statusAddScopeButton = new JButton("Add host to Target Scope");
+    private final JLabel statusQueueLabel = new JLabel("-");
     private final JLabel errorLabelTitle = new JLabel("Last error:");
     private final JLabel errorValue = new JLabel();
     private final JTextField accessField;
@@ -122,6 +125,18 @@ public final class KeeperTab {
     private final JSpinner minInterval = UiKit.intSpinner(15, 0, 600, 90);
     private final JSpinner maxFailures = UiKit.intSpinner(5, 1, 100, 90);
 
+    // Request queue tab
+    private final JCheckBox queueEnabled = new JCheckBox("Enable request queue (throttle requests instead of sending all at once)");
+    private final JSpinner queueMaxConcurrent = UiKit.intSpinner(1, 1, 50, 90);
+    private final JSpinner queueDelayMs = new JSpinner(new javax.swing.SpinnerNumberModel(200, 0, 60_000, 50));
+    private final JSpinner queueLeaseTimeout = UiKit.intSpinner(60, 5, 600, 90);
+    private final JLabel queueLiveState = new JLabel("-");
+    private final JLabel queueLiveInFlight = new JLabel("0 / 1");
+    private final JLabel queueLiveWaiting = new JLabel("0");
+    private final JLabel queueLiveDispatched = new JLabel("0");
+    private final JLabel queueLiveExpired = new JLabel("0");
+    private JButton flushQueueButton;
+
     // Log tab
     private final JTextArea logArea;
     private final JCheckBox autoScrollLog = new JCheckBox("Auto-scroll", true);
@@ -130,12 +145,15 @@ public final class KeeperTab {
     private final Registration scopeRegistration;
 
     public KeeperTab(MontoyaApi api, ConfigStore store, TokenManager tokens, BurpFlows flows,
-                     KeeperHttpHandler handler, KeeperLog log) {
+                     KeeperHttpHandler handler, RequestQueue queue, KeeperLog log) {
         this.api = api;
         this.store = store;
         this.tokens = tokens;
         this.handler = handler;
+        this.queue = queue;
         this.monoFont = UiKit.editorFont(api);
+        Dimension dq = queueDelayMs.getPreferredSize();
+        queueDelayMs.setPreferredSize(new Dimension(Math.max(dq.width, 90), dq.height));
 
         this.accessField = UiKit.readOnlyField(monoFont);
         this.refreshField = UiKit.readOnlyField(monoFont);
@@ -163,6 +181,7 @@ public final class KeeperTab {
         tabs.addTab("Login request", loginPanel);
         tabs.addTab("Token placement", buildPlacement());
         tabs.addTab("Expiry & retry", buildExpiry());
+        tabs.addTab("Request queue", buildQueue());
         tabs.addTab("Log", buildLog());
         root.add(tabs, BorderLayout.CENTER);
 
@@ -245,10 +264,11 @@ public final class KeeperTab {
         statusAddScopeButton.addActionListener(e -> addConfiguredHostToScope());
         JPanel scopeRow = UiKit.hRow(8, statusScopeLabel, statusAddScopeButton);
         UiKit.addFormRow(overview, 2, "Target scope:", scopeRow, true, null);
+        UiKit.addFormRow(overview, 3, "Request queue:", statusQueueLabel, true, null);
 
         errorValue.setForeground(UiKit.RED);
         GridBagConstraints eg = UiKit.gbc();
-        eg.gridy = 3;
+        eg.gridy = 4;
         eg.gridx = 0;
         overview.add(errorLabelTitle, eg);
         eg.gridx = 1;
@@ -257,8 +277,8 @@ public final class KeeperTab {
         eg.fill = GridBagConstraints.HORIZONTAL;
         overview.add(errorValue, eg);
 
-        UiKit.addFormRow(overview, 4, "Access token:", accessField, true, UiKit.copyButton(() -> tokens.accessToken()));
-        UiKit.addFormRow(overview, 5, "Refresh token:", refreshField, true, UiKit.copyButton(() -> tokens.refreshToken()));
+        UiKit.addFormRow(overview, 5, "Access token:", accessField, true, UiKit.copyButton(() -> tokens.accessToken()));
+        UiKit.addFormRow(overview, 6, "Refresh token:", refreshField, true, UiKit.copyButton(() -> tokens.refreshToken()));
 
         page.add(overview, BorderLayout.NORTH);
 
@@ -502,6 +522,105 @@ public final class KeeperTab {
         minInterval.setEnabled(on);
     }
 
+    // ------------------------------------------------------------------ Request queue tab
+
+    private JPanel buildQueue() {
+        JPanel content = new JPanel(new GridBagLayout());
+        content.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
+        final int labelColW = 240;
+
+        // Card 1: Queue settings
+        JPanel settings = new JPanel(new GridBagLayout());
+        settings.setBorder(UiKit.sectionBorder("Queue & Throttling Settings"));
+
+        GridBagConstraints qg = UiKit.gbc();
+        qg.gridy = 0;
+        qg.gridx = 0;
+        qg.gridwidth = 3;
+        qg.weightx = 1.0;
+        qg.fill = GridBagConstraints.HORIZONTAL;
+        queueEnabled.setFont(queueEnabled.getFont().deriveFont(Font.BOLD));
+        queueEnabled.addActionListener(e -> updateQueueFieldStates());
+        settings.add(queueEnabled, qg);
+
+        UiKit.addFormRow(settings, 1, "Max concurrent requests:", labelColW, queueMaxConcurrent, false,
+                UiKit.hintLabel("1 = strict one-by-one FIFO queue; increase for limited parallelism"));
+        UiKit.addFormRow(settings, 2, "Delay between requests (ms):", labelColW, queueDelayMs, false,
+                UiKit.hintLabel("Pause between queued requests to avoid rate limits / WAF blocks (0 = no delay)"));
+        UiKit.addFormRow(settings, 3, "Stuck-request timeout (seconds):", labelColW, queueLeaseTimeout, false,
+                UiKit.hintLabel("Auto-releases a slot if Burp never receives a response (prevents deadlocks)"));
+
+        GridBagConstraints ng = UiKit.gbc();
+        ng.gridy = 4;
+        ng.gridx = 0;
+        ng.gridwidth = 3;
+        ng.weightx = 1.0;
+        ng.fill = GridBagConstraints.HORIZONTAL;
+        ng.insets = new Insets(6, 4, 2, 4);
+        settings.add(UiKit.wrapText(
+                "Applies to in-scope requests from the Burp tools selected on 'Token placement'. "
+                        + "Refresh, login, and 401-retry requests bypass the queue so authentication never deadlocks, "
+                        + "and each queued request receives a fresh JWT right before it is sent.",
+                true), ng);
+
+        // Card 2: Live queue status
+        JPanel live = new JPanel(new GridBagLayout());
+        live.setBorder(UiKit.sectionBorder("Live Queue Status"));
+        UiKit.addFormRow(live, 0, "Status:", labelColW, queueLiveState, true, null);
+        UiKit.addFormRow(live, 1, "In-flight requests:", labelColW, queueLiveInFlight, true, null);
+        UiKit.addFormRow(live, 2, "Waiting in queue:", labelColW, queueLiveWaiting, true, null);
+        UiKit.addFormRow(live, 3, "Total queued & dispatched:", labelColW, queueLiveDispatched, true, null);
+        UiKit.addFormRow(live, 4, "Auto-released (timed out):", labelColW, queueLiveExpired, true, null);
+
+        flushQueueButton = UiKit.button("Release stuck slots now",
+                "Clears active slot tracking and immediately wakes any waiting requests", () -> {
+                    queue.flush();
+                    refreshStatus();
+                });
+        GridBagConstraints fg = UiKit.gbc();
+        fg.gridy = 5;
+        fg.gridx = 0;
+        fg.gridwidth = 3;
+        fg.insets = new Insets(8, 4, 2, 4);
+        live.add(flushQueueButton, fg);
+
+        GridBagConstraints cg = new GridBagConstraints();
+        cg.gridx = 0;
+        cg.weightx = 1.0;
+        cg.fill = GridBagConstraints.HORIZONTAL;
+        cg.anchor = GridBagConstraints.NORTH;
+
+        cg.gridy = 0;
+        cg.insets = new Insets(0, 0, 10, 0);
+        content.add(settings, cg);
+
+        cg.gridy = 1;
+        cg.insets = new Insets(0, 0, 0, 0);
+        content.add(live, cg);
+
+        cg.gridy = 2;
+        cg.weighty = 1.0;
+        cg.fill = GridBagConstraints.BOTH;
+        JPanel spacer = new JPanel();
+        spacer.setOpaque(false);
+        content.add(spacer, cg);
+
+        JScrollPane scroll = new JScrollPane(content);
+        scroll.setBorder(null);
+        scroll.getVerticalScrollBar().setUnitIncrement(16);
+
+        JPanel wrapper = new JPanel(new BorderLayout());
+        wrapper.add(scroll, BorderLayout.CENTER);
+        return wrapper;
+    }
+
+    private void updateQueueFieldStates() {
+        boolean on = queueEnabled.isSelected();
+        queueMaxConcurrent.setEnabled(on);
+        queueDelayMs.setEnabled(on);
+        queueLeaseTimeout.setEnabled(on);
+    }
+
     // ------------------------------------------------------------------ Log tab
 
     private JPanel buildLog() {
@@ -545,7 +664,12 @@ public final class KeeperTab {
         regex.setText(c.invalidResponseRegex);
         minInterval.setValue(c.minRefreshIntervalSeconds);
         maxFailures.setValue(c.maxConsecutiveFailures);
+        queueEnabled.setSelected(c.queueEnabled);
+        queueMaxConcurrent.setValue(Math.max(1, c.queueMaxConcurrent));
+        queueDelayMs.setValue(Math.max(0, c.queueDelayMs));
+        queueLeaseTimeout.setValue(Math.max(5, c.queueLeaseTimeoutSeconds));
         updateRetryFieldStates();
+        updateQueueFieldStates();
         refreshStatus();
     }
 
@@ -581,6 +705,10 @@ public final class KeeperTab {
         c.invalidResponseRegex = regex.getText().trim();
         c.minRefreshIntervalSeconds = (Integer) minInterval.getValue();
         c.maxConsecutiveFailures = (Integer) maxFailures.getValue();
+        c.queueEnabled = queueEnabled.isSelected();
+        c.queueMaxConcurrent = (Integer) queueMaxConcurrent.getValue();
+        c.queueDelayMs = (Integer) queueDelayMs.getValue();
+        c.queueLeaseTimeoutSeconds = (Integer) queueLeaseTimeout.getValue();
 
         if (!c.invalidResponseRegex.isEmpty() && c.invalidPattern() == null) {
             enabled.setSelected(store.get().enabled);
@@ -656,6 +784,9 @@ public final class KeeperTab {
         // Target scope status
         updateScopeIndicators(c);
 
+        // Request queue live status
+        updateQueueIndicators(c);
+
         // Last error row
         boolean hasErr = s.lastError() != null && !s.lastError().isBlank();
         if (errorLabelTitle.isVisible() != hasErr) {
@@ -692,6 +823,32 @@ public final class KeeperTab {
             lastRenderedRefresh = s.refreshToken();
             refreshField.setText(s.refreshToken() == null ? "-" : s.refreshToken());
             refreshField.setCaretPosition(0);
+        }
+    }
+
+    private void updateQueueIndicators(Config c) {
+        RequestQueue.Snapshot q = queue.snapshot();
+        if (!q.enabled()) {
+            statusQueueLabel.setText("Off (requests run concurrently)");
+            statusQueueLabel.setForeground(UiKit.mutedColor());
+            queueLiveState.setText("Disabled");
+            queueLiveState.setForeground(UiKit.mutedColor());
+        } else {
+            String summary = "Active  —  In-flight: " + q.inFlight() + "/" + q.maxConcurrent()
+                    + "   |   Waiting: " + q.waiting()
+                    + "   |   Dispatched: " + q.dispatched()
+                    + (c.queueDelayMs > 0 ? "   |   Delay: " + c.queueDelayMs + "ms" : "");
+            statusQueueLabel.setText(summary);
+            statusQueueLabel.setForeground(q.waiting() > 0 ? UiKit.AMBER : UiKit.GREEN);
+            queueLiveState.setText(q.waiting() > 0 ? "Active (throttling " + q.waiting() + " queued request(s))" : "Active (idle)");
+            queueLiveState.setForeground(q.waiting() > 0 ? UiKit.AMBER : UiKit.GREEN);
+        }
+        queueLiveInFlight.setText(q.inFlight() + " / " + q.maxConcurrent());
+        queueLiveWaiting.setText(String.valueOf(q.waiting()));
+        queueLiveDispatched.setText(String.valueOf(q.dispatched()));
+        queueLiveExpired.setText(String.valueOf(q.expiredLeases()));
+        if (flushQueueButton != null) {
+            flushQueueButton.setEnabled(q.inFlight() > 0 || q.waiting() > 0);
         }
     }
 

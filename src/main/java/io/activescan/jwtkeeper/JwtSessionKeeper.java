@@ -9,6 +9,7 @@ import io.activescan.jwtkeeper.burp.KeeperHttpHandler;
 import io.activescan.jwtkeeper.burp.KeeperSessionAction;
 import io.activescan.jwtkeeper.burp.TokenInjector;
 import io.activescan.jwtkeeper.core.KeeperLog;
+import io.activescan.jwtkeeper.core.RequestQueue;
 import io.activescan.jwtkeeper.core.TokenManager;
 import io.activescan.jwtkeeper.ui.KeeperTab;
 
@@ -38,26 +39,31 @@ public final class JwtSessionKeeper implements BurpExtension {
         tokens.addListener(() -> store.saveTokens(tokens));
 
         TokenInjector injector = new TokenInjector(tokens);
-        KeeperHttpHandler handler = new KeeperHttpHandler(api, store, tokens, injector, log);
+        RequestQueue queue = new RequestQueue(store::get, log, Clock.systemUTC());
+        store.addListener(queue::onConfigChanged);
+        KeeperHttpHandler handler = new KeeperHttpHandler(api, store, tokens, injector, queue, log);
         api.http().registerHttpHandler(handler);
         api.http().registerSessionHandlingAction(new KeeperSessionAction(store, injector));
 
-        KeeperTab tab = createTabOnEdt(api, store, tokens, flows, handler, log);
+        KeeperTab tab = createTabOnEdt(api, store, tokens, flows, handler, queue, log);
         api.userInterface().registerSuiteTab("JWT Keeper", tab.component());
         api.userInterface().registerContextMenuItemsProvider(new KeeperContextMenu(api, store, tokens, log));
-        api.extension().registerUnloadingHandler(() -> SwingUtilities.invokeLater(tab::dispose));
+        api.extension().registerUnloadingHandler(() -> {
+            queue.dispose();
+            SwingUtilities.invokeLater(tab::dispose);
+        });
 
         log.info(NAME + " loaded. Right-click your refresh request > JWT Session Keeper > Use as REFRESH request to get started.");
     }
 
     private static KeeperTab createTabOnEdt(MontoyaApi api, ConfigStore store, TokenManager tokens, BurpFlows flows,
-                                            KeeperHttpHandler handler, KeeperLog log) {
+                                            KeeperHttpHandler handler, RequestQueue queue, KeeperLog log) {
         if (SwingUtilities.isEventDispatchThread()) {
-            return new KeeperTab(api, store, tokens, flows, handler, log);
+            return new KeeperTab(api, store, tokens, flows, handler, queue, log);
         }
         AtomicReference<KeeperTab> ref = new AtomicReference<>();
         try {
-            SwingUtilities.invokeAndWait(() -> ref.set(new KeeperTab(api, store, tokens, flows, handler, log)));
+            SwingUtilities.invokeAndWait(() -> ref.set(new KeeperTab(api, store, tokens, flows, handler, queue, log)));
         } catch (Exception e) {
             throw new IllegalStateException("Failed to initialize JWT Keeper UI", e);
         }
