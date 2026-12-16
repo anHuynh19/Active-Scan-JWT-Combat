@@ -116,6 +116,7 @@ public final class KeeperTab {
     private final JSpinner skew = UiKit.intSpinner(60, 0, 3600, 90);
     private final JSpinner fallbackTtl = UiKit.intSpinner(300, 10, 86_400, 90);
     private final JCheckBox retry = new JCheckBox("Retry a request once with a renewed token when the session looks expired");
+    private final JCheckBox retryMissingToken = new JCheckBox("Also add the current token and retry when a 401/expired request had no token at all");
     private final JTextField statuses = new JTextField();
     private final JTextField regex = new JTextField();
     private final JSpinner minInterval = UiKit.intSpinner(15, 0, 600, 90);
@@ -421,15 +422,35 @@ public final class KeeperTab {
         retry.addActionListener(e -> updateRetryFieldStates());
         reactive.add(retry, rg);
 
-        UiKit.addFormRow(reactive, 1, "Expired-session HTTP status codes:", labelColW, statuses, true, null);
-        addSubHint(reactive, 2, "Comma-separated status codes that trigger a renew + retry (e.g. 401 or 401, 403)");
+        GridBagConstraints mg = UiKit.gbc();
+        mg.gridy = 1;
+        mg.gridx = 0;
+        mg.gridwidth = 3;
+        mg.weightx = 1.0;
+        mg.fill = GridBagConstraints.HORIZONTAL;
+        mg.insets = new Insets(2, 22, 0, 4);
+        reactive.add(retryMissingToken, mg);
 
-        UiKit.addFormRow(reactive, 3, "Expired-session response regex (optional):", labelColW, regex, true, null);
-        addSubHint(reactive, 4, "Matches raw HTTP response when the app uses HTTP 200 for errors, e.g. (?i)token (is )?expired|invalid_token");
+        GridBagConstraints mh = UiKit.gbc();
+        mh.gridy = 2;
+        mh.gridx = 0;
+        mh.gridwidth = 3;
+        mh.weightx = 1.0;
+        mh.fill = GridBagConstraints.HORIZONTAL;
+        mh.insets = new Insets(0, 44, 6, 4);
+        reactive.add(UiKit.wrapText(
+                "Off by default so unauthenticated-access checks keep seeing 401; enable to replay missing-auth 401s with your current token.",
+                true), mh);
 
-        UiKit.addFormRow(reactive, 5, "Ignore rejections of tokens younger than (s):", labelColW, minInterval, false,
+        UiKit.addFormRow(reactive, 3, "Expired-session HTTP status codes:", labelColW, statuses, true, null);
+        addSubHint(reactive, 4, "Comma-separated status codes that trigger a renew + retry (e.g. 401 or 401, 403)");
+
+        UiKit.addFormRow(reactive, 5, "Expired-session response regex (optional):", labelColW, regex, true, null);
+        addSubHint(reactive, 6, "Matches raw HTTP response when the app uses HTTP 200 for errors, e.g. (?i)token (is )?expired|invalid_token");
+
+        UiKit.addFormRow(reactive, 7, "Ignore rejections of tokens younger than (s):", labelColW, minInterval, false,
                 UiKit.hintLabel("Avoids refresh loops when a fresh token gets an authorization denial (401/403)"));
-        UiKit.addFormRow(reactive, 6, "Pause after consecutive failures:", labelColW, maxFailures, false,
+        UiKit.addFormRow(reactive, 8, "Pause after consecutive failures:", labelColW, maxFailures, false,
                 UiKit.hintLabel("Circuit breaker to prevent account lockout during scan"));
 
         GridBagConstraints cg = new GridBagConstraints();
@@ -475,6 +496,7 @@ public final class KeeperTab {
 
     private void updateRetryFieldStates() {
         boolean on = retry.isSelected();
+        retryMissingToken.setEnabled(on);
         statuses.setEnabled(on);
         regex.setEnabled(on);
         minInterval.setEnabled(on);
@@ -518,6 +540,7 @@ public final class KeeperTab {
         skew.setValue(c.refreshSkewSeconds);
         fallbackTtl.setValue(c.fallbackTtlSeconds);
         retry.setSelected(c.retryOnInvalid);
+        retryMissingToken.setSelected(c.retryMissingToken);
         statuses.setText(c.invalidStatusCodes);
         regex.setText(c.invalidResponseRegex);
         minInterval.setValue(c.minRefreshIntervalSeconds);
@@ -553,6 +576,7 @@ public final class KeeperTab {
         c.refreshSkewSeconds = (Integer) skew.getValue();
         c.fallbackTtlSeconds = (Integer) fallbackTtl.getValue();
         c.retryOnInvalid = retry.isSelected();
+        c.retryMissingToken = retryMissingToken.isSelected();
         c.invalidStatusCodes = statuses.getText().trim();
         c.invalidResponseRegex = regex.getText().trim();
         c.minRefreshIntervalSeconds = (Integer) minInterval.getValue();

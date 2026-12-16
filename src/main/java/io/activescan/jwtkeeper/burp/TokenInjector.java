@@ -54,8 +54,7 @@ public final class TokenInjector {
 
         HttpRequest out = request;
         if (found.isEmpty()) {
-            for (TokenLocation loc : locs) out = write(out, loc, token);
-            return out;
+            return addToken(out, c, token);
         }
         for (Found f : found) {
             if (token.equals(f.token())) continue;
@@ -63,6 +62,13 @@ public final class TokenInjector {
                 out = write(out, f.location(), token);
             }
         }
+        return out;
+    }
+
+    /** Adds {@code token} to all enabled configured locations. */
+    public HttpRequest addToken(HttpRequest request, Config c, String token) {
+        HttpRequest out = request;
+        for (TokenLocation loc : enabledLocations(c)) out = write(out, loc, token);
         return out;
     }
 

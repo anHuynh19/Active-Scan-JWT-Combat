@@ -13,6 +13,7 @@ import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.requests.HttpRequest;
 import io.activescan.jwtkeeper.core.Config;
 import io.activescan.jwtkeeper.core.KeeperLog;
+import io.activescan.jwtkeeper.core.TokenLocation;
 import io.activescan.jwtkeeper.core.TokenManager;
 
 import java.util.List;
@@ -94,27 +95,42 @@ public final class KeeperHttpHandler implements HttpHandler {
             if (!looksExpired(c, response.statusCode(), response)) return ResponseReceivedAction.continueWith(response);
 
             List<TokenInjector.Found> found = injector.find(req, TokenInjector.enabledLocations(c));
-            if (found.isEmpty()) return ResponseReceivedAction.continueWith(response);
-            // Only retry requests carrying session tokens we manage - never "fix" a tampered token.
-            for (TokenInjector.Found f : found) {
-                if (!tokens.shouldReplace(f.token(), c.replaceMode)) return ResponseReceivedAction.continueWith(response);
-            }
+            HttpRequest retry;
+            boolean addedMissing = false;
+            if (found.isEmpty()) {
+                if (!c.retryMissingToken) return ResponseReceivedAction.continueWith(response);
+                List<TokenLocation> locs = TokenInjector.enabledLocations(c);
+                if (locs.isEmpty()) return ResponseReceivedAction.continueWith(response);
+                String token = tokens.getValidAccessToken();
+                if (token == null) return ResponseReceivedAction.continueWith(response);
+                retry = injector.addToken(req, c, token);
+                addedMissing = true;
+            } else {
+                // Only retry requests carrying session tokens we manage - never "fix" a tampered token.
+                for (TokenInjector.Found f : found) {
+                    if (!tokens.shouldReplace(f.token(), c.replaceMode)) return ResponseReceivedAction.continueWith(response);
+                }
 
-            String used = found.get(0).token();
-            String fresh = tokens.onTokenRejected(used);
-            if (fresh == null || fresh.equals(used)) return ResponseReceivedAction.continueWith(response);
+                String used = found.get(0).token();
+                String fresh = tokens.onTokenRejected(used);
+                if (fresh == null || fresh.equals(used)) return ResponseReceivedAction.continueWith(response);
 
-            HttpRequest retry = req;
-            for (TokenInjector.Found f : found) {
-                retry = injector.swap(retry, c, f.token(), fresh);
+                retry = req;
+                for (TokenInjector.Found f : found) {
+                    retry = injector.swap(retry, c, f.token(), fresh);
+                }
             }
             retry = retry.withHeader(BurpFlows.INTERNAL_HEADER, "retry");
             HttpRequestResponse rr = api.http().sendRequest(retry);
             if (rr == null || rr.response() == null) return ResponseReceivedAction.continueWith(response);
             long n = retried.incrementAndGet();
             if (n <= 5 || n % 50 == 0) {
-                log.info("Session-expired response on " + req.method() + " " + req.path() + " -> retried with renewed token (HTTP "
-                        + rr.response().statusCode() + ")" + (n > 5 ? " [total retries: " + n + "]" : ""));
+                String prefix = addedMissing
+                        ? "Missing-token HTTP " + response.statusCode() + " on " + req.method() + " " + req.path()
+                        + " -> added token and retried (HTTP " + rr.response().statusCode() + ")"
+                        : "Session-expired response on " + req.method() + " " + req.path()
+                        + " -> retried with renewed token (HTTP " + rr.response().statusCode() + ")";
+                log.info(prefix + (n > 5 ? " [total retries: " + n + "]" : ""));
             }
             Annotations a = response.annotations();
             return a == null

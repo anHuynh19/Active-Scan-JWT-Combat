@@ -3,9 +3,17 @@ package io.activescan.jwtkeeper.burp;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.core.ToolSource;
 import burp.api.montoya.core.ToolType;
+import burp.api.montoya.http.Http;
+import burp.api.montoya.http.handler.HttpResponseReceived;
+import burp.api.montoya.http.handler.ResponseReceivedAction;
+import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.params.HttpParameter;
 import burp.api.montoya.http.message.params.HttpParameterType;
 import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.http.message.responses.HttpResponse;
+import burp.api.montoya.internal.MontoyaObjectFactory;
+import burp.api.montoya.internal.ObjectFactoryLocator;
+import burp.api.montoya.persistence.PersistedObject;
 import burp.api.montoya.scope.Scope;
 import io.activescan.jwtkeeper.core.Config;
 import io.activescan.jwtkeeper.core.KeeperLog;
@@ -42,6 +50,10 @@ class TokenInjectorAndHandlerTest {
                 HttpRequest.class.getClassLoader(),
                 new Class<?>[]{HttpRequest.class},
                 (proxy, method, args) -> switch (method.getName()) {
+                    case "url" -> "https://in-scope.example/api/data";
+                    case "method" -> "GET";
+                    case "path" -> "/api/data";
+                    case "isInScope" -> true;
                     case "headerValue" -> {
                         String target = (String) args[0];
                         yield headers.entrySet().stream()
@@ -220,5 +232,99 @@ class TokenInjectorAndHandlerTest {
                     case "isInScope" -> false;
                     default -> throw new UnsupportedOperationException(m.getName());
                 });
+    }
+
+    @Test
+    void retryMissingToken401OnlyWhenEnabled() {
+        String validTok = jwt("alice", 1_000_000_500L);
+        Config c = new Config();
+        c.enabled = true;
+        c.retryOnInvalid = true;
+        c.retryMissingToken = false;
+
+        Map<String, String> storageMap = new LinkedHashMap<>();
+        PersistedObject persisted = (PersistedObject) Proxy.newProxyInstance(
+                PersistedObject.class.getClassLoader(), new Class<?>[]{PersistedObject.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "getString" -> storageMap.get(a[0]);
+                    case "setString" -> { storageMap.put((String) a[0], (String) a[1]); yield null; }
+                    default -> null;
+                });
+        ConfigStore store = new ConfigStore(persisted, new KeeperLog());
+        store.update(c);
+
+        HttpResponse retriedOk = (HttpResponse) Proxy.newProxyInstance(
+                HttpResponse.class.getClassLoader(), new Class<?>[]{HttpResponse.class},
+                (p, m, a) -> "statusCode".equals(m.getName()) ? (short) 200 : null);
+        HttpRequestResponse retryPair = (HttpRequestResponse) Proxy.newProxyInstance(
+                HttpRequestResponse.class.getClassLoader(), new Class<?>[]{HttpRequestResponse.class},
+                (p, m, a) -> "response".equals(m.getName()) ? retriedOk : null);
+
+        List<HttpRequest> sent = new java.util.ArrayList<>();
+        Http fakeHttp = (Http) Proxy.newProxyInstance(
+                Http.class.getClassLoader(), new Class<?>[]{Http.class},
+                (p, m, a) -> {
+                    if ("sendRequest".equals(m.getName())) {
+                        sent.add((HttpRequest) a[0]);
+                        return retryPair;
+                    }
+                    return null;
+                });
+        Scope fakeScope = (Scope) Proxy.newProxyInstance(
+                Scope.class.getClassLoader(), new Class<?>[]{Scope.class},
+                (p, m, a) -> "isInScope".equals(m.getName()));
+        MontoyaApi fakeApi = (MontoyaApi) Proxy.newProxyInstance(
+                MontoyaApi.class.getClassLoader(), new Class<?>[]{MontoyaApi.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "http" -> fakeHttp;
+                    case "scope" -> fakeScope;
+                    default -> null;
+                });
+
+        HttpRequest noAuthReq = fakeRequest(Map.of(), Map.of(), Map.of(), Map.of());
+        HttpResponseReceived resp401 = (HttpResponseReceived) Proxy.newProxyInstance(
+                HttpResponseReceived.class.getClassLoader(), new Class<?>[]{HttpResponseReceived.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "messageId" -> 77;
+                    case "initiatingRequest" -> noAuthReq;
+                    case "toolSource" -> tool(ToolType.SCANNER);
+                    case "statusCode" -> (short) 401;
+                    case "annotations" -> null;
+                    default -> null;
+                });
+
+        MontoyaObjectFactory prev = ObjectFactoryLocator.FACTORY;
+        ObjectFactoryLocator.FACTORY = (MontoyaObjectFactory) Proxy.newProxyInstance(
+                MontoyaObjectFactory.class.getClassLoader(), new Class<?>[]{MontoyaObjectFactory.class},
+                (p, m, a) -> {
+                    if ("responseResult".equals(m.getName())) {
+                        HttpResponse chosen = (HttpResponse) a[0];
+                        return (ResponseReceivedAction) Proxy.newProxyInstance(
+                                ResponseReceivedAction.class.getClassLoader(), new Class<?>[]{ResponseReceivedAction.class},
+                                (p2, m2, a2) -> "response".equals(m2.getName()) ? chosen : null);
+                    }
+                    return null;
+                });
+        try {
+            TokenManager tm = seededManager(c, validTok);
+            KeeperHttpHandler handler = new KeeperHttpHandler(fakeApi, store, tm, injector(tm), new KeeperLog());
+
+            // 1) Off by default: missing-token 401 is left untouched.
+            ResponseReceivedAction r1 = handler.handleHttpResponseReceived(resp401);
+            assertSame(resp401, r1.response());
+            assertTrue(sent.isEmpty());
+            assertEquals(0, handler.retriedCount());
+
+            // 2) Enabled: adds current token, marks internal, replays once, returns retried 200 response.
+            store.edit(cfg -> cfg.retryMissingToken = true);
+            ResponseReceivedAction r2 = handler.handleHttpResponseReceived(resp401);
+            assertSame(retriedOk, r2.response());
+            assertEquals(1, sent.size());
+            assertEquals("Bearer " + validTok, sent.get(0).headerValue("Authorization"));
+            assertEquals("retry", sent.get(0).headerValue(BurpFlows.INTERNAL_HEADER));
+            assertEquals(1, handler.retriedCount());
+        } finally {
+            ObjectFactoryLocator.FACTORY = prev;
+        }
     }
 }

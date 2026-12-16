@@ -61,6 +61,8 @@ public final class Config {
     public int fallbackTtlSeconds = 300;
 
     public boolean retryOnInvalid = true;
+    /** When true, a 401/expired response on a request that had no token at all is retried with the current token added. */
+    public boolean retryMissingToken = false;
     /** Comma-separated status codes that mean "session expired". */
     public String invalidStatusCodes = "401";
     /** Optional regex matched against the raw response that also means "session expired". */

@@ -160,9 +160,12 @@ class JwtAndDetectorTest {
     @Test
     void configRoundTripAndInvalidDetection() {
         Config c = new Config();
+        assertFalse(c.retryMissingToken);
+        c.retryMissingToken = true;
         c.invalidStatusCodes = "401, 403";
         c.invalidResponseRegex = "(?i)token expired";
         Config back = Config.fromJson(c.toJson());
+        assertTrue(back.retryMissingToken);
         assertEquals(c.invalidStatusSet(), back.invalidStatusSet());
         assertTrue(back.isInvalidSessionResponse(403, ""));
         assertTrue(back.isInvalidSessionResponse(200, "HTTP/1.1 200 OK\r\n\r\n{\"error\":\"Token Expired\"}"));
