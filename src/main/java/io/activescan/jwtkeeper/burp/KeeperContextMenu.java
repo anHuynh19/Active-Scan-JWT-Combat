@@ -3,6 +3,7 @@ package io.activescan.jwtkeeper.burp;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.http.HttpService;
 import burp.api.montoya.http.message.HttpRequestResponse;
+import burp.api.montoya.http.message.requests.HttpRequest;
 import burp.api.montoya.ui.contextmenu.ContextMenuEvent;
 import burp.api.montoya.ui.contextmenu.ContextMenuItemsProvider;
 import io.activescan.jwtkeeper.core.Config;
@@ -10,6 +11,7 @@ import io.activescan.jwtkeeper.core.Detector;
 import io.activescan.jwtkeeper.core.ExtractionRule;
 import io.activescan.jwtkeeper.core.Jwt;
 import io.activescan.jwtkeeper.core.KeeperLog;
+import io.activescan.jwtkeeper.core.ScanQueue;
 import io.activescan.jwtkeeper.core.TokenLocation;
 import io.activescan.jwtkeeper.core.TokenManager;
 
@@ -21,41 +23,124 @@ import java.awt.Component;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Right-click menu: one-click setup from requests in Proxy history / Repeater / Logger. */
+/** Right-click menu: multi-select Active Scan queueing + one-click token setup from Proxy / Repeater / Target. */
 public final class KeeperContextMenu implements ContextMenuItemsProvider {
 
     private final MontoyaApi api;
     private final ConfigStore store;
     private final TokenManager tokens;
+    private final ScanQueue scanQueue;
     private final KeeperLog log;
 
-    public KeeperContextMenu(MontoyaApi api, ConfigStore store, TokenManager tokens, KeeperLog log) {
+    public KeeperContextMenu(MontoyaApi api, ConfigStore store, TokenManager tokens, ScanQueue scanQueue, KeeperLog log) {
         this.api = api;
         this.store = store;
         this.tokens = tokens;
+        this.scanQueue = scanQueue;
         this.log = log;
     }
 
     @Override
     public List<Component> provideMenuItems(ContextMenuEvent event) {
-        HttpRequestResponse rr = event.messageEditorRequestResponse()
-                .map(m -> m.requestResponse())
-                .orElseGet(() -> event.selectedRequestResponses().size() == 1 ? event.selectedRequestResponses().get(0) : null);
-        if (rr == null || rr.request() == null) return List.of();
+        List<HttpRequestResponse> selected = collectSelected(event);
+        if (selected.isEmpty()) return List.of();
 
         JMenu menu = new JMenu("JWT Session Keeper");
-        JMenuItem refresh = new JMenuItem("Use as REFRESH request");
-        refresh.addActionListener(e -> useAsFlow(rr, true));
-        JMenuItem login = new JMenuItem("Use as LOGIN request (re-login fallback)");
-        login.addActionListener(e -> useAsFlow(rr, false));
-        JMenuItem detect = new JMenuItem("Detect token placement from this API request");
-        detect.addActionListener(e -> detectLocations(rr));
-        menu.add(refresh);
-        menu.add(login);
-        menu.add(detect);
+
+        String queueLabel = selected.size() == 1
+                ? "Add to Active Scan queue"
+                : "Add " + selected.size() + " requests to Active Scan queue";
+        JMenuItem addScan = new JMenuItem(queueLabel);
+        addScan.addActionListener(e -> enqueueForScan(selected));
+        menu.add(addScan);
+
+        if (selected.size() == 1) {
+            HttpRequestResponse rr = selected.get(0);
+            menu.addSeparator();
+            JMenuItem refresh = new JMenuItem("Use as REFRESH request");
+            refresh.addActionListener(e -> useAsFlow(rr, true));
+            JMenuItem login = new JMenuItem("Use as LOGIN request (re-login fallback)");
+            login.addActionListener(e -> useAsFlow(rr, false));
+            JMenuItem detect = new JMenuItem("Detect token placement from this API request");
+            detect.addActionListener(e -> detectLocations(rr));
+            menu.add(refresh);
+            menu.add(login);
+            menu.add(detect);
+        }
+
         List<Component> out = new ArrayList<>();
         out.add(menu);
         return out;
+    }
+
+    private static List<HttpRequestResponse> collectSelected(ContextMenuEvent event) {
+        List<HttpRequestResponse> out = new ArrayList<>();
+        List<HttpRequestResponse> multi = event.selectedRequestResponses();
+        if (multi != null && !multi.isEmpty()) {
+            for (HttpRequestResponse rr : multi) {
+                if (rr != null && rr.request() != null) out.add(rr);
+            }
+            return out;
+        }
+        event.messageEditorRequestResponse().ifPresent(m -> {
+            HttpRequestResponse rr = m.requestResponse();
+            if (rr != null && rr.request() != null) out.add(rr);
+        });
+        return out;
+    }
+
+    private void enqueueForScan(List<HttpRequestResponse> selected) {
+        List<ScanQueue.QueuedRequest> batch = new ArrayList<>(selected.size());
+        int outOfScope = 0;
+        for (HttpRequestResponse rr : selected) {
+            HttpRequest req = rr.request();
+            if (req == null) continue;
+            String host = req.httpService() != null ? req.httpService().host() : "";
+            String url = safeUrl(req);
+            if (!isUrlInScope(url)) outOfScope++;
+            batch.add(new ScanQueue.QueuedRequest(req.method(), host, req.path(), url, req));
+        }
+        ScanQueue.EnqueueResult res = scanQueue.enqueue(batch);
+        StringBuilder msg = new StringBuilder();
+        msg.append("Added ").append(res.added()).append(" request(s) to the Active Scan queue.");
+        if (res.duplicatesSkipped() > 0) {
+            msg.append("\nSkipped ").append(res.duplicatesSkipped()).append(" duplicate(s) already in the queue.");
+        }
+        if (outOfScope > 0) {
+            msg.append("\nNote: ").append(outOfScope).append(" queued request(s) are currently NOT in Burp Target > Scope "
+                    + "(add them to Target Scope if JWT Keeper should manage their JWTs during the scan).");
+        }
+        if (res.added() > 0 && !scanQueue.snapshot().running()) {
+            msg.append("\n\nStart scanning the queue now?");
+            String text = msg.toString();
+            SwingUtilities.invokeLater(() -> {
+                int choice = JOptionPane.showConfirmDialog(
+                        api.userInterface().swingUtils().suiteFrame(), text,
+                        "JWT Session Keeper - Active Scan Queue", JOptionPane.YES_NO_OPTION, JOptionPane.QUESTION_MESSAGE);
+                if (choice == JOptionPane.YES_OPTION) scanQueue.start();
+            });
+        } else {
+            show("Active Scan Queue", msg.toString());
+        }
+    }
+
+    private static String safeUrl(HttpRequest req) {
+        try {
+            String u = req.url();
+            if (u != null) return u;
+        } catch (RuntimeException ignored) {
+            // fallback
+        }
+        return req.path();
+    }
+
+    private boolean isUrlInScope(String url) {
+        if (url == null || url.isBlank()) return false;
+        try {
+            return api.scope().isInScope(url);
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     private void useAsFlow(HttpRequestResponse rr, boolean isRefresh) {
@@ -111,7 +196,7 @@ public final class KeeperContextMenu implements ContextMenuItemsProvider {
 
         String title = isRefresh ? "Refresh request configured" : "Login request configured";
         log.info(title + " (" + svc.host() + rr.request().path() + ")");
-        appendScopeNote(rr.request().url(), report);
+        appendScopeNote(safeUrl(rr.request()), report);
         if (!store.get().enabled) report.append("\nRemember to tick 'Enabled' on the JWT Keeper tab.");
         show(title, report.toString());
     }
@@ -139,7 +224,7 @@ public final class KeeperContextMenu implements ContextMenuItemsProvider {
             }
         }
         log.info("Token placement detected: " + locs);
-        appendScopeNote(rr.request().url(), sb);
+        appendScopeNote(safeUrl(rr.request()), sb);
         show("Token placement detected", sb.toString());
     }
 

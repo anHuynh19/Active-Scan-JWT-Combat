@@ -10,7 +10,7 @@ import io.activescan.jwtkeeper.burp.KeeperHttpHandler;
 import io.activescan.jwtkeeper.core.Config;
 import io.activescan.jwtkeeper.core.Jwt;
 import io.activescan.jwtkeeper.core.KeeperLog;
-import io.activescan.jwtkeeper.core.RequestQueue;
+import io.activescan.jwtkeeper.core.ScanQueue;
 import io.activescan.jwtkeeper.core.TokenLocation;
 import io.activescan.jwtkeeper.core.TokenManager;
 
@@ -35,6 +35,7 @@ import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.SwingWorker;
 import javax.swing.Timer;
+import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
 import java.awt.BorderLayout;
 import java.awt.Color;
@@ -69,7 +70,7 @@ public final class KeeperTab {
     private final ConfigStore store;
     private final TokenManager tokens;
     private final KeeperHttpHandler handler;
-    private final RequestQueue queue;
+    private final ScanQueue scanQueue;
     private final Font monoFont;
 
     private final JPanel root = new JPanel(new BorderLayout());
@@ -125,17 +126,22 @@ public final class KeeperTab {
     private final JSpinner minInterval = UiKit.intSpinner(15, 0, 600, 90);
     private final JSpinner maxFailures = UiKit.intSpinner(5, 1, 100, 90);
 
-    // Request queue tab
-    private final JCheckBox queueEnabled = new JCheckBox("Enable request queue (throttle requests instead of sending all at once)");
-    private final JSpinner queueMaxConcurrent = UiKit.intSpinner(1, 1, 50, 90);
-    private final JSpinner queueDelayMs = new JSpinner(new javax.swing.SpinnerNumberModel(200, 0, 60_000, 50));
-    private final JSpinner queueLeaseTimeout = UiKit.intSpinner(60, 5, 600, 90);
-    private final JLabel queueLiveState = new JLabel("-");
-    private final JLabel queueLiveInFlight = new JLabel("0 / 1");
-    private final JLabel queueLiveWaiting = new JLabel("0");
-    private final JLabel queueLiveDispatched = new JLabel("0");
-    private final JLabel queueLiveExpired = new JLabel("0");
-    private JButton flushQueueButton;
+    // Active Scan queue tab
+    private final JSpinner scanMaxConcurrent = UiKit.intSpinner(1, 1, 10, 75);
+    private final JSpinner scanDelaySec = UiKit.intSpinner(5, 0, 3600, 75);
+    private final JSpinner scanIdleSec = UiKit.intSpinner(30, 5, 600, 75);
+    private final JCheckBox scanDeduplicate = new JCheckBox("Skip duplicate Method + URL", true);
+    private final JCheckBox scanDeleteFinished = new JCheckBox("Remove finished tasks from Burp Dashboard", false);
+    private final JLabel scanSummaryLabel = new JLabel("Idle — queue is empty");
+    private JButton scanStartPauseButton;
+    private JButton scanSkipButton;
+    private final DefaultTableModel scanModel = new DefaultTableModel(
+            new Object[]{"#", "Status", "Method", "Host", "Path", "Requests", "Issues", "Detail / Burp status"}, 0) {
+        @Override
+        public boolean isCellEditable(int row, int col) { return false; }
+    };
+    private final JTable scanTable = new JTable(scanModel);
+    private List<ScanQueue.ItemView> lastRenderedScanItems = List.of();
 
     // Log tab
     private final JTextArea logArea;
@@ -145,15 +151,13 @@ public final class KeeperTab {
     private final Registration scopeRegistration;
 
     public KeeperTab(MontoyaApi api, ConfigStore store, TokenManager tokens, BurpFlows flows,
-                     KeeperHttpHandler handler, RequestQueue queue, KeeperLog log) {
+                     KeeperHttpHandler handler, ScanQueue scanQueue, KeeperLog log) {
         this.api = api;
         this.store = store;
         this.tokens = tokens;
         this.handler = handler;
-        this.queue = queue;
+        this.scanQueue = scanQueue;
         this.monoFont = UiKit.editorFont(api);
-        Dimension dq = queueDelayMs.getPreferredSize();
-        queueDelayMs.setPreferredSize(new Dimension(Math.max(dq.width, 90), dq.height));
 
         this.accessField = UiKit.readOnlyField(monoFont);
         this.refreshField = UiKit.readOnlyField(monoFont);
@@ -181,13 +185,14 @@ public final class KeeperTab {
         tabs.addTab("Login request", loginPanel);
         tabs.addTab("Token placement", buildPlacement());
         tabs.addTab("Expiry & retry", buildExpiry());
-        tabs.addTab("Request queue", buildQueue());
+        tabs.addTab("Scan queue", buildScanQueue());
         tabs.addTab("Log", buildLog());
         root.add(tabs, BorderLayout.CENTER);
 
         log.addSink(this::appendLog);
         store.addListener(() -> SwingUtilities.invokeLater(this::loadFromConfig));
         tokens.addListener(() -> SwingUtilities.invokeLater(this::refreshStatus));
+        scanQueue.addListener(() -> SwingUtilities.invokeLater(this::refreshScanQueueUi));
         scopeRegistration = api.scope().registerScopeChangeHandler(change -> {
             handler.resetOutOfScopeHints();
             SwingUtilities.invokeLater(this::refreshStatus);
@@ -264,7 +269,7 @@ public final class KeeperTab {
         statusAddScopeButton.addActionListener(e -> addConfiguredHostToScope());
         JPanel scopeRow = UiKit.hRow(8, statusScopeLabel, statusAddScopeButton);
         UiKit.addFormRow(overview, 2, "Target scope:", scopeRow, true, null);
-        UiKit.addFormRow(overview, 3, "Request queue:", statusQueueLabel, true, null);
+        UiKit.addFormRow(overview, 3, "Scan queue:", statusQueueLabel, true, null);
 
         errorValue.setForeground(UiKit.RED);
         GridBagConstraints eg = UiKit.gbc();
@@ -522,103 +527,151 @@ public final class KeeperTab {
         minInterval.setEnabled(on);
     }
 
-    // ------------------------------------------------------------------ Request queue tab
+    // ------------------------------------------------------------------ Active Scan queue tab
 
-    private JPanel buildQueue() {
-        JPanel content = new JPanel(new GridBagLayout());
-        content.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
-        final int labelColW = 240;
+    private JPanel buildScanQueue() {
+        JPanel page = new JPanel(new BorderLayout(0, 10));
+        page.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
 
-        // Card 1: Queue settings
-        JPanel settings = new JPanel(new GridBagLayout());
-        settings.setBorder(UiKit.sectionBorder("Queue & Throttling Settings"));
+        // North: intro + controls/settings card
+        JPanel top = new JPanel(new BorderLayout(0, 8));
+        top.add(UiKit.wrapText(
+                "Queue requests to run Burp Suite Pro Active Scans sequentially instead of launching them all at once. "
+                        + "Right-click 1 or multiple requests in Proxy history / Site map / Repeater -> Extensions -> JWT Session Keeper -> Add to Active Scan queue.",
+                true), BorderLayout.NORTH);
 
-        GridBagConstraints qg = UiKit.gbc();
-        qg.gridy = 0;
-        qg.gridx = 0;
-        qg.gridwidth = 3;
-        qg.weightx = 1.0;
-        qg.fill = GridBagConstraints.HORIZONTAL;
-        queueEnabled.setFont(queueEnabled.getFont().deriveFont(Font.BOLD));
-        queueEnabled.addActionListener(e -> updateQueueFieldStates());
-        settings.add(queueEnabled, qg);
+        JPanel controlsCard = new JPanel(new BorderLayout(0, 8));
+        controlsCard.setBorder(UiKit.sectionBorder("Active Scan Queue Controls"));
 
-        UiKit.addFormRow(settings, 1, "Max concurrent requests:", labelColW, queueMaxConcurrent, false,
-                UiKit.hintLabel("1 = strict one-by-one FIFO queue; increase for limited parallelism"));
-        UiKit.addFormRow(settings, 2, "Delay between requests (ms):", labelColW, queueDelayMs, false,
-                UiKit.hintLabel("Pause between queued requests to avoid rate limits / WAF blocks (0 = no delay)"));
-        UiKit.addFormRow(settings, 3, "Stuck-request timeout (seconds):", labelColW, queueLeaseTimeout, false,
-                UiKit.hintLabel("Auto-releases a slot if Burp never receives a response (prevents deadlocks)"));
+        // Status + primary Start/Pause + Skip bar
+        JPanel actionBar = new JPanel(new BorderLayout(10, 0));
+        actionBar.setOpaque(false);
+        scanSummaryLabel.setFont(scanSummaryLabel.getFont().deriveFont(Font.BOLD));
+        actionBar.add(scanSummaryLabel, BorderLayout.CENTER);
 
-        GridBagConstraints ng = UiKit.gbc();
-        ng.gridy = 4;
-        ng.gridx = 0;
-        ng.gridwidth = 3;
-        ng.weightx = 1.0;
-        ng.fill = GridBagConstraints.HORIZONTAL;
-        ng.insets = new Insets(6, 4, 2, 4);
-        settings.add(UiKit.wrapText(
-                "Applies to in-scope requests from the Burp tools selected on 'Token placement'. "
-                        + "Refresh, login, and 401-retry requests bypass the queue so authentication never deadlocks, "
-                        + "and each queued request receives a fresh JWT right before it is sent.",
-                true), ng);
+        scanStartPauseButton = UiKit.button("Start queue", "Start scanning queued requests sequentially", () -> {
+            if (scanQueue.snapshot().running()) {
+                scanQueue.pause();
+            } else {
+                applyScanQueueSettings();
+                scanQueue.start();
+            }
+        });
+        scanStartPauseButton.setFont(scanStartPauseButton.getFont().deriveFont(Font.BOLD));
+        scanSkipButton = UiKit.button("Skip current -> Next", "Stop current audit task and move to the next queued request",
+                scanQueue::skipActive);
+        JPanel primaryBtns = UiKit.hRow(6, scanStartPauseButton, scanSkipButton);
+        actionBar.add(primaryBtns, BorderLayout.EAST);
+        controlsCard.add(actionBar, BorderLayout.NORTH);
 
-        // Card 2: Live queue status
-        JPanel live = new JPanel(new GridBagLayout());
-        live.setBorder(UiKit.sectionBorder("Live Queue Status"));
-        UiKit.addFormRow(live, 0, "Status:", labelColW, queueLiveState, true, null);
-        UiKit.addFormRow(live, 1, "In-flight requests:", labelColW, queueLiveInFlight, true, null);
-        UiKit.addFormRow(live, 2, "Waiting in queue:", labelColW, queueLiveWaiting, true, null);
-        UiKit.addFormRow(live, 3, "Total queued & dispatched:", labelColW, queueLiveDispatched, true, null);
-        UiKit.addFormRow(live, 4, "Auto-released (timed out):", labelColW, queueLiveExpired, true, null);
+        // Settings rows
+        scanMaxConcurrent.setToolTipText("1 = finish scanning request #1 before starting #2; increase for limited parallel scans");
+        scanDelaySec.setToolTipText("Cooldown delay in seconds after a scan completes before launching the next one");
+        scanIdleSec.setToolTipText("Marks a scan finished if Burp's live audit sends no new requests for this many seconds");
+        scanDeduplicate.setToolTipText("Ignore requests whose Method + URL is already pending or scanning in the queue");
+        scanDeleteFinished.setToolTipText("Automatically removes finished audit tasks from the Burp Dashboard");
 
-        flushQueueButton = UiKit.button("Release stuck slots now",
-                "Clears active slot tracking and immediately wakes any waiting requests", () -> {
-                    queue.flush();
-                    refreshStatus();
-                });
-        GridBagConstraints fg = UiKit.gbc();
-        fg.gridy = 5;
-        fg.gridx = 0;
-        fg.gridwidth = 3;
-        fg.insets = new Insets(8, 4, 2, 4);
-        live.add(flushQueueButton, fg);
+        JPanel settingsPanel = new JPanel(new GridBagLayout());
+        settingsPanel.setOpaque(false);
+        JPanel row1 = UiKit.hRow(8,
+                new JLabel("Max concurrent scans:"), scanMaxConcurrent,
+                new JLabel("   Delay between scans (s):"), scanDelaySec,
+                new JLabel("   Idle finish timeout (s):"), scanIdleSec);
+        GridBagConstraints g1 = UiKit.gbc();
+        g1.gridy = 0; g1.gridx = 0; g1.weightx = 1.0; g1.fill = GridBagConstraints.HORIZONTAL;
+        settingsPanel.add(row1, g1);
 
-        GridBagConstraints cg = new GridBagConstraints();
-        cg.gridx = 0;
-        cg.weightx = 1.0;
-        cg.fill = GridBagConstraints.HORIZONTAL;
-        cg.anchor = GridBagConstraints.NORTH;
+        JPanel row2 = UiKit.hRow(14, scanDeduplicate, scanDeleteFinished);
+        GridBagConstraints g2 = UiKit.gbc();
+        g2.gridy = 1; g2.gridx = 0; g2.weightx = 1.0; g2.fill = GridBagConstraints.HORIZONTAL;
+        settingsPanel.add(row2, g2);
+        controlsCard.add(settingsPanel, BorderLayout.SOUTH);
 
-        cg.gridy = 0;
-        cg.insets = new Insets(0, 0, 10, 0);
-        content.add(settings, cg);
+        top.add(controlsCard, BorderLayout.CENTER);
+        page.add(top, BorderLayout.NORTH);
 
-        cg.gridy = 1;
-        cg.insets = new Insets(0, 0, 0, 0);
-        content.add(live, cg);
+        // Center: Queue table + row management toolbar
+        scanTable.setRowHeight(Math.max(24, scanTable.getRowHeight() + 6));
+        scanTable.setFillsViewportHeight(true);
+        scanTable.getColumnModel().getColumn(0).setMaxWidth(55);
+        scanTable.getColumnModel().getColumn(0).setPreferredWidth(45);
+        scanTable.getColumnModel().getColumn(1).setPreferredWidth(85);
+        scanTable.getColumnModel().getColumn(1).setMaxWidth(105);
+        scanTable.getColumnModel().getColumn(2).setPreferredWidth(65);
+        scanTable.getColumnModel().getColumn(2).setMaxWidth(85);
+        scanTable.getColumnModel().getColumn(3).setPreferredWidth(180);
+        scanTable.getColumnModel().getColumn(4).setPreferredWidth(230);
+        scanTable.getColumnModel().getColumn(5).setPreferredWidth(70);
+        scanTable.getColumnModel().getColumn(5).setMaxWidth(85);
+        scanTable.getColumnModel().getColumn(6).setPreferredWidth(55);
+        scanTable.getColumnModel().getColumn(6).setMaxWidth(70);
+        scanTable.getColumnModel().getColumn(7).setPreferredWidth(190);
+        scanTable.getColumnModel().getColumn(1).setCellRenderer(new ScanStatusRenderer());
 
-        cg.gridy = 2;
-        cg.weighty = 1.0;
-        cg.fill = GridBagConstraints.BOTH;
-        JPanel spacer = new JPanel();
-        spacer.setOpaque(false);
-        content.add(spacer, cg);
+        JScrollPane tableScroll = new JScrollPane(scanTable);
+        tableScroll.setPreferredSize(new Dimension(700, 260));
 
-        JScrollPane scroll = new JScrollPane(content);
-        scroll.setBorder(null);
-        scroll.getVerticalScrollBar().setUnitIncrement(16);
+        JPanel rowBar = UiKit.hRow(6,
+                UiKit.button("Move Up", "Move selected item earlier in the queue", () -> {
+                    Set<Integer> ids = selectedScanIds();
+                    if (ids.size() == 1) scanQueue.moveUp(ids.iterator().next());
+                }),
+                UiKit.button("Move Down", "Move selected item later in the queue", () -> {
+                    Set<Integer> ids = selectedScanIds();
+                    if (ids.size() == 1) scanQueue.moveDown(ids.iterator().next());
+                }),
+                UiKit.button("Re-queue selected", "Reset selected finished/failed/skipped items back to Pending",
+                        () -> scanQueue.requeue(selectedScanIds())),
+                UiKit.button("Remove", "Remove selected items (cancels active scan if scanning)",
+                        () -> scanQueue.remove(selectedScanIds())),
+                UiKit.button("Clear finished", "Remove Done / Skipped / Failed rows", scanQueue::clearFinished),
+                UiKit.button("Clear all", "Pause queue, cancel active scans, and clear all rows", scanQueue::clearAll));
 
-        JPanel wrapper = new JPanel(new BorderLayout());
-        wrapper.add(scroll, BorderLayout.CENTER);
-        return wrapper;
+        JPanel tableCard = new JPanel(new BorderLayout(0, 8));
+        tableCard.setBorder(UiKit.sectionBorder("Queued Active Scans"));
+        tableCard.add(tableScroll, BorderLayout.CENTER);
+        tableCard.add(rowBar, BorderLayout.SOUTH);
+        page.add(tableCard, BorderLayout.CENTER);
+
+        return page;
     }
 
-    private void updateQueueFieldStates() {
-        boolean on = queueEnabled.isSelected();
-        queueMaxConcurrent.setEnabled(on);
-        queueDelayMs.setEnabled(on);
-        queueLeaseTimeout.setEnabled(on);
+    private Set<Integer> selectedScanIds() {
+        Set<Integer> ids = new LinkedHashSet<>();
+        for (int row : scanTable.getSelectedRows()) {
+            Object val = scanModel.getValueAt(row, 0);
+            if (val instanceof Integer id) ids.add(id);
+        }
+        return ids;
+    }
+
+    private void applyScanQueueSettings() {
+        store.edit(c -> {
+            c.scanMaxConcurrent = (Integer) scanMaxConcurrent.getValue();
+            c.scanDelaySeconds = (Integer) scanDelaySec.getValue();
+            c.scanIdleCompleteSeconds = (Integer) scanIdleSec.getValue();
+            c.scanDeduplicate = scanDeduplicate.isSelected();
+            c.scanDeleteFinishedTasks = scanDeleteFinished.isSelected();
+        });
+    }
+
+    private static final class ScanStatusRenderer extends DefaultTableCellRenderer {
+        @Override
+        public java.awt.Component getTableCellRendererComponent(JTable table, Object value, boolean isSelected,
+                                                                boolean hasFocus, int row, int col) {
+            super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, col);
+            if (!isSelected && value instanceof ScanQueue.Status st) {
+                setFont(getFont().deriveFont(st == ScanQueue.Status.SCANNING ? Font.BOLD : Font.PLAIN));
+                setForeground(switch (st) {
+                    case PENDING -> UiKit.mutedColor();
+                    case SCANNING -> UiKit.AMBER;
+                    case DONE -> UiKit.GREEN;
+                    case SKIPPED -> UiKit.mutedColor();
+                    case FAILED -> UiKit.RED;
+                });
+            }
+            return this;
+        }
     }
 
     // ------------------------------------------------------------------ Log tab
@@ -664,12 +717,12 @@ public final class KeeperTab {
         regex.setText(c.invalidResponseRegex);
         minInterval.setValue(c.minRefreshIntervalSeconds);
         maxFailures.setValue(c.maxConsecutiveFailures);
-        queueEnabled.setSelected(c.queueEnabled);
-        queueMaxConcurrent.setValue(Math.max(1, c.queueMaxConcurrent));
-        queueDelayMs.setValue(Math.max(0, c.queueDelayMs));
-        queueLeaseTimeout.setValue(Math.max(5, c.queueLeaseTimeoutSeconds));
+        scanMaxConcurrent.setValue(Math.max(1, c.scanMaxConcurrent));
+        scanDelaySec.setValue(Math.max(0, c.scanDelaySeconds));
+        scanIdleSec.setValue(Math.max(5, c.scanIdleCompleteSeconds));
+        scanDeduplicate.setSelected(c.scanDeduplicate);
+        scanDeleteFinished.setSelected(c.scanDeleteFinishedTasks);
         updateRetryFieldStates();
-        updateQueueFieldStates();
         refreshStatus();
     }
 
@@ -705,10 +758,11 @@ public final class KeeperTab {
         c.invalidResponseRegex = regex.getText().trim();
         c.minRefreshIntervalSeconds = (Integer) minInterval.getValue();
         c.maxConsecutiveFailures = (Integer) maxFailures.getValue();
-        c.queueEnabled = queueEnabled.isSelected();
-        c.queueMaxConcurrent = (Integer) queueMaxConcurrent.getValue();
-        c.queueDelayMs = (Integer) queueDelayMs.getValue();
-        c.queueLeaseTimeoutSeconds = (Integer) queueLeaseTimeout.getValue();
+        c.scanMaxConcurrent = (Integer) scanMaxConcurrent.getValue();
+        c.scanDelaySeconds = (Integer) scanDelaySec.getValue();
+        c.scanIdleCompleteSeconds = (Integer) scanIdleSec.getValue();
+        c.scanDeduplicate = scanDeduplicate.isSelected();
+        c.scanDeleteFinishedTasks = scanDeleteFinished.isSelected();
 
         if (!c.invalidResponseRegex.isEmpty() && c.invalidPattern() == null) {
             enabled.setSelected(store.get().enabled);
@@ -784,8 +838,8 @@ public final class KeeperTab {
         // Target scope status
         updateScopeIndicators(c);
 
-        // Request queue live status
-        updateQueueIndicators(c);
+        // Active Scan queue live status
+        refreshScanQueueUi();
 
         // Last error row
         boolean hasErr = s.lastError() != null && !s.lastError().isBlank();
@@ -826,29 +880,55 @@ public final class KeeperTab {
         }
     }
 
-    private void updateQueueIndicators(Config c) {
-        RequestQueue.Snapshot q = queue.snapshot();
-        if (!q.enabled()) {
-            statusQueueLabel.setText("Off (requests run concurrently)");
+    private void refreshScanQueueUi() {
+        ScanQueue.Snapshot q = scanQueue.snapshot();
+        String stateWord = q.running() ? "Running" : (q.scanning() > 0 ? "Pausing" : "Idle");
+        String summary;
+        if (q.items().isEmpty()) {
+            summary = "Idle — queue is empty";
             statusQueueLabel.setForeground(UiKit.mutedColor());
-            queueLiveState.setText("Disabled");
-            queueLiveState.setForeground(UiKit.mutedColor());
+            scanSummaryLabel.setForeground(UiKit.mutedColor());
         } else {
-            String summary = "Active  —  In-flight: " + q.inFlight() + "/" + q.maxConcurrent()
-                    + "   |   Waiting: " + q.waiting()
-                    + "   |   Dispatched: " + q.dispatched()
-                    + (c.queueDelayMs > 0 ? "   |   Delay: " + c.queueDelayMs + "ms" : "");
-            statusQueueLabel.setText(summary);
-            statusQueueLabel.setForeground(q.waiting() > 0 ? UiKit.AMBER : UiKit.GREEN);
-            queueLiveState.setText(q.waiting() > 0 ? "Active (throttling " + q.waiting() + " queued request(s))" : "Active (idle)");
-            queueLiveState.setForeground(q.waiting() > 0 ? UiKit.AMBER : UiKit.GREEN);
+            summary = stateWord + "  —  Scanning: " + q.scanning() + "/" + q.maxConcurrent()
+                    + "   |   Pending: " + q.pending()
+                    + "   |   Done: " + q.done()
+                    + (q.failed() > 0 ? "   |   Failed: " + q.failed() : "")
+                    + "   |   Issues: " + q.totalIssues()
+                    + (q.cooldownRemainingSec() > 0 ? "   |   Next in " + q.cooldownRemainingSec() + "s" : "");
+            Color col = q.scanning() > 0 ? UiKit.AMBER : (q.running() ? UiKit.GREEN : UiKit.mutedColor());
+            statusQueueLabel.setForeground(col);
+            scanSummaryLabel.setForeground(col);
         }
-        queueLiveInFlight.setText(q.inFlight() + " / " + q.maxConcurrent());
-        queueLiveWaiting.setText(String.valueOf(q.waiting()));
-        queueLiveDispatched.setText(String.valueOf(q.dispatched()));
-        queueLiveExpired.setText(String.valueOf(q.expiredLeases()));
-        if (flushQueueButton != null) {
-            flushQueueButton.setEnabled(q.inFlight() > 0 || q.waiting() > 0);
+        statusQueueLabel.setText(summary);
+        scanSummaryLabel.setText(summary);
+
+        if (scanStartPauseButton != null) {
+            scanStartPauseButton.setText(q.running() ? "Pause queue" : "Start queue");
+            scanStartPauseButton.setEnabled(q.running() || q.pending() > 0);
+        }
+        if (scanSkipButton != null) {
+            scanSkipButton.setEnabled(q.scanning() > 0);
+        }
+
+        // Only rebuild table rows when items actually changed (avoids selection/scroll flicker)
+        if (!q.items().equals(lastRenderedScanItems)) {
+            lastRenderedScanItems = q.items();
+            Set<Integer> selectedIds = selectedScanIds();
+            scanModel.setRowCount(0);
+            for (ScanQueue.ItemView item : q.items()) {
+                scanModel.addRow(new Object[]{
+                        item.id(), item.status(), item.method(), item.host(), item.path(),
+                        item.requestCount(), item.issueCount(), item.detail()
+                });
+            }
+            if (!selectedIds.isEmpty()) {
+                for (int row = 0; row < scanModel.getRowCount(); row++) {
+                    Object val = scanModel.getValueAt(row, 0);
+                    if (val instanceof Integer id && selectedIds.contains(id)) {
+                        scanTable.addRowSelectionInterval(row, row);
+                    }
+                }
+            }
         }
     }
 

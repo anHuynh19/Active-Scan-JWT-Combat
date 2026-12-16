@@ -3,13 +3,14 @@ package io.activescan.jwtkeeper;
 import burp.api.montoya.BurpExtension;
 import burp.api.montoya.MontoyaApi;
 import io.activescan.jwtkeeper.burp.BurpFlows;
+import io.activescan.jwtkeeper.burp.BurpScanLauncher;
 import io.activescan.jwtkeeper.burp.ConfigStore;
 import io.activescan.jwtkeeper.burp.KeeperContextMenu;
 import io.activescan.jwtkeeper.burp.KeeperHttpHandler;
 import io.activescan.jwtkeeper.burp.KeeperSessionAction;
 import io.activescan.jwtkeeper.burp.TokenInjector;
 import io.activescan.jwtkeeper.core.KeeperLog;
-import io.activescan.jwtkeeper.core.RequestQueue;
+import io.activescan.jwtkeeper.core.ScanQueue;
 import io.activescan.jwtkeeper.core.TokenManager;
 import io.activescan.jwtkeeper.ui.KeeperTab;
 
@@ -39,17 +40,18 @@ public final class JwtSessionKeeper implements BurpExtension {
         tokens.addListener(() -> store.saveTokens(tokens));
 
         TokenInjector injector = new TokenInjector(tokens);
-        RequestQueue queue = new RequestQueue(store::get, log, Clock.systemUTC());
-        store.addListener(queue::onConfigChanged);
-        KeeperHttpHandler handler = new KeeperHttpHandler(api, store, tokens, injector, queue, log);
+        KeeperHttpHandler handler = new KeeperHttpHandler(api, store, tokens, injector, log);
         api.http().registerHttpHandler(handler);
         api.http().registerSessionHandlingAction(new KeeperSessionAction(store, injector));
 
-        KeeperTab tab = createTabOnEdt(api, store, tokens, flows, handler, queue, log);
+        BurpScanLauncher scanLauncher = new BurpScanLauncher(api, store, injector, log);
+        ScanQueue scanQueue = new ScanQueue(store::get, scanLauncher, log, Clock.systemUTC());
+
+        KeeperTab tab = createTabOnEdt(api, store, tokens, flows, handler, scanQueue, log);
         api.userInterface().registerSuiteTab("JWT Keeper", tab.component());
-        api.userInterface().registerContextMenuItemsProvider(new KeeperContextMenu(api, store, tokens, log));
+        api.userInterface().registerContextMenuItemsProvider(new KeeperContextMenu(api, store, tokens, scanQueue, log));
         api.extension().registerUnloadingHandler(() -> {
-            queue.dispose();
+            scanQueue.dispose();
             SwingUtilities.invokeLater(tab::dispose);
         });
 
@@ -57,13 +59,13 @@ public final class JwtSessionKeeper implements BurpExtension {
     }
 
     private static KeeperTab createTabOnEdt(MontoyaApi api, ConfigStore store, TokenManager tokens, BurpFlows flows,
-                                            KeeperHttpHandler handler, RequestQueue queue, KeeperLog log) {
+                                            KeeperHttpHandler handler, ScanQueue scanQueue, KeeperLog log) {
         if (SwingUtilities.isEventDispatchThread()) {
-            return new KeeperTab(api, store, tokens, flows, handler, queue, log);
+            return new KeeperTab(api, store, tokens, flows, handler, scanQueue, log);
         }
         AtomicReference<KeeperTab> ref = new AtomicReference<>();
         try {
-            SwingUtilities.invokeAndWait(() -> ref.set(new KeeperTab(api, store, tokens, flows, handler, queue, log)));
+            SwingUtilities.invokeAndWait(() -> ref.set(new KeeperTab(api, store, tokens, flows, handler, scanQueue, log)));
         } catch (Exception e) {
             throw new IllegalStateException("Failed to initialize JWT Keeper UI", e);
         }

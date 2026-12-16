@@ -13,7 +13,6 @@ import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.requests.HttpRequest;
 import io.activescan.jwtkeeper.core.Config;
 import io.activescan.jwtkeeper.core.KeeperLog;
-import io.activescan.jwtkeeper.core.RequestQueue;
 import io.activescan.jwtkeeper.core.TokenLocation;
 import io.activescan.jwtkeeper.core.TokenManager;
 
@@ -33,7 +32,6 @@ public final class KeeperHttpHandler implements HttpHandler {
     private final ConfigStore store;
     private final TokenManager tokens;
     private final TokenInjector injector;
-    private final RequestQueue queue;
     private final KeeperLog log;
 
     /** Tracks message IDs of our own refresh/login/retry requests so we never intercept or re-retry them. */
@@ -45,16 +43,10 @@ public final class KeeperHttpHandler implements HttpHandler {
     private final AtomicLong skippedOutOfScope = new AtomicLong();
 
     public KeeperHttpHandler(MontoyaApi api, ConfigStore store, TokenManager tokens, TokenInjector injector, KeeperLog log) {
-        this(api, store, tokens, injector, null, log);
-    }
-
-    public KeeperHttpHandler(MontoyaApi api, ConfigStore store, TokenManager tokens, TokenInjector injector,
-                             RequestQueue queue, KeeperLog log) {
         this.api = api;
         this.store = store;
         this.tokens = tokens;
         this.injector = injector;
-        this.queue = queue;
         this.log = log;
     }
 
@@ -78,14 +70,6 @@ public final class KeeperHttpHandler implements HttpHandler {
             onOutOfScope(request, c);
             return RequestToBeSentAction.continueWith(request);
         }
-        if (queue != null) {
-            queue.acquire(request.messageId());
-            c = store.get(); // re-read after waiting in queue so a freshly disabled config is honoured
-            if (!c.enabled) {
-                queue.release(request.messageId());
-                return RequestToBeSentAction.continueWith(request);
-            }
-        }
         try {
             HttpRequest out = injector.inject(request, c);
             if (out != request) injected.incrementAndGet();
@@ -101,13 +85,13 @@ public final class KeeperHttpHandler implements HttpHandler {
         if (internalMessageIds.remove(response.messageId()) != null) {
             return ResponseReceivedAction.continueWith(response);
         }
+        Config c = store.get();
+        if (!c.retryOnInvalid) return ResponseReceivedAction.continueWith(response);
+        HttpRequest req = response.initiatingRequest();
+        if (req == null || !matchesTool(c, response.toolSource()) || !isInTargetScope(req)) {
+            return ResponseReceivedAction.continueWith(response);
+        }
         try {
-            Config c = store.get();
-            if (!c.retryOnInvalid) return ResponseReceivedAction.continueWith(response);
-            HttpRequest req = response.initiatingRequest();
-            if (req == null || !matchesTool(c, response.toolSource()) || !isInTargetScope(req)) {
-                return ResponseReceivedAction.continueWith(response);
-            }
             if (!looksExpired(c, response.statusCode(), response)) return ResponseReceivedAction.continueWith(response);
 
             List<TokenInjector.Found> found = injector.find(req, TokenInjector.enabledLocations(c));
@@ -155,8 +139,6 @@ public final class KeeperHttpHandler implements HttpHandler {
         } catch (RuntimeException e) {
             log.error("Retry failed: " + e);
             return ResponseReceivedAction.continueWith(response);
-        } finally {
-            if (queue != null) queue.release(response.messageId());
         }
     }
 

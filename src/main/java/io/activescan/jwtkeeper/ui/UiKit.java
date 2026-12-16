@@ -108,7 +108,9 @@ final class UiKit {
     static JSpinner intSpinner(int value, int min, int max, int widthPx) {
         JSpinner s = new JSpinner(new SpinnerNumberModel(value, min, max, 1));
         Dimension d = s.getPreferredSize();
-        s.setPreferredSize(new Dimension(Math.max(d.width, widthPx), d.height));
+        Dimension fixed = new Dimension(Math.max(d.width, widthPx), d.height);
+        s.setPreferredSize(fixed);
+        s.setMaximumSize(fixed);
         return s;
     }
 

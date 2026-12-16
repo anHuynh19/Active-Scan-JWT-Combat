@@ -72,14 +72,16 @@ public final class Config {
     /** Stop trying after this many failed renewals in a row (protects against account lockout). */
     public int maxConsecutiveFailures = 5;
 
-    /** Request queue / throttling (optional; prevents sending all requests concurrently). */
-    public boolean queueEnabled = false;
-    /** Maximum in-flight queued requests (1 = strict one-by-one FIFO queue). */
-    public int queueMaxConcurrent = 1;
-    /** Delay in milliseconds between queued requests (0 = send next immediately when a slot frees up). */
-    public int queueDelayMs = 200;
-    /** Safety timeout in seconds after which an uncompleted slot is auto-released (prevents deadlocks). */
-    public int queueLeaseTimeoutSeconds = 60;
+    /** Active Scan queue settings (queues selected requests for sequential Burp Pro active scans). */
+    public int scanMaxConcurrent = 1;
+    /** Cooldown delay in seconds after a scan finishes before launching the next queued scan. */
+    public int scanDelaySeconds = 5;
+    /** Mark a scan complete if Burp's live audit sends no new requests for this many seconds. */
+    public int scanIdleCompleteSeconds = 30;
+    /** Remove completed audit tasks from Burp Dashboard automatically. */
+    public boolean scanDeleteFinishedTasks = false;
+    /** Skip duplicate Method + URL entries already pending/scanning in the queue. */
+    public boolean scanDeduplicate = true;
 
     // ---------------------------------------------------------------- helpers
 
@@ -143,9 +145,9 @@ public final class Config {
         if (locations == null) locations = new ArrayList<>();
         if (tools == null) tools = new LinkedHashSet<>();
         if (replaceMode == null) replaceMode = ReplaceMode.SMART;
-        if (queueMaxConcurrent < 1) queueMaxConcurrent = 1;
-        if (queueDelayMs < 0) queueDelayMs = 0;
-        if (queueLeaseTimeoutSeconds < 5) queueLeaseTimeoutSeconds = 60;
+        if (scanMaxConcurrent < 1) scanMaxConcurrent = 1;
+        if (scanDelaySeconds < 0) scanDelaySeconds = 0;
+        if (scanIdleCompleteSeconds < 5) scanIdleCompleteSeconds = 30;
         return this;
     }
 }
